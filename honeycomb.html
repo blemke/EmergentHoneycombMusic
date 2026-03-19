@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Living Honeycomb</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #0d0600; overflow: hidden; width: 100vw; height: 100vh; font-family: Georgia, serif; }
+canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+#ui {
+  position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 10px; align-items: center;
+}
+#ui button {
+  background: rgba(20,8,0,0.78); border: 0.5px solid rgba(255,160,40,0.3);
+  color: rgba(255,175,55,0.8); font-family: Georgia, serif; font-size: 12px;
+  letter-spacing: 0.1em; padding: 5px 14px; cursor: pointer; border-radius: 3px;
+  transition: background 0.2s;
+}
+#ui button:hover { background: rgba(70,28,0,0.88); }
+#gen { color: rgba(255,155,35,0.38); font-size: 12px; letter-spacing: 0.12em; min-width: 90px; text-align: center; }
+#hint {
+  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+  color: rgba(255,150,30,0.28); font-size: 12px; letter-spacing: 0.1em; pointer-events: none;
+  transition: opacity 1.5s;
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <button id="btnPause">pause</button>
+  <button id="btnClear">clear</button>
+  <button id="btnMute">mute</button>
+  <span id="gen">gen 0</span>
+</div>
+<div id="hint">click to drop a stone · near = high · far = low · left = soft · right = bright</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+
+  // ─── Audio ──────────────────────────────────────────────────────────────────
+  let audioCtx = null, masterGain = null, muted = false;
+
+  function ensureAudio(){
+    if(audioCtx) return;
+    audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.setValueAtTime(0, audioCtx.currentTime);
+    masterGain.gain.linearRampToValueAtTime(0.7, audioCtx.currentTime+0.3);
+    masterGain.connect(audioCtx.destination);
+  }
+
+  // A minor pentatonic, two octaves. Row 0 = closest (bottom screen) = HIGH pitch.
+  // Row 12 = farthest (top screen) = LOW pitch. So we reverse: index 0 = highest.
+  const PENTA_FREQS_ASC = [
+    110.00, 123.47, 130.81, 164.81, 196.00,
+    220.00, 246.94, 261.63, 329.63, 392.00,
+    440.00, 493.88, 523.25
+  ];
+  // Reverse so row 0 (nearest) = highest freq
+  const PENTA_FREQS = [...PENTA_FREQS_ASC].reverse();
+
+  const waveCache = {};
+  function getWave(col){
+    if(!audioCtx) return null;
+    if(waveCache[col]) return waveCache[col];
+    const N = 16, t = col/14;
+    const real = new Float32Array(N+1), imag = new Float32Array(N+1);
+    for(let n=1;n<=N;n++){
+      const sinA = n===1?1:0;
+      const triA = n%2===1 ? (1/(n*n))*(Math.floor((n-1)/2)%2===0?1:-1) : 0;
+      const sawA = 1/n;
+      let amp;
+      if(t<0.5){ const u=t*2; amp=sinA*(1-u)+triA*u; }
+      else      { const u=(t-0.5)*2; amp=triA*(1-u)+sawA*u; }
+      imag[n]=amp;
+    }
+    let mx=0; for(let n=1;n<=N;n++) mx=Math.max(mx,Math.abs(imag[n]));
+    if(mx>0) for(let n=1;n<=N;n++) imag[n]/=mx;
+    waveCache[col]=audioCtx.createPeriodicWave(real,imag,{disableNormalization:false});
+    return waveCache[col];
+  }
+
+  function CellAudio(freq,col){ this.osc=null;this.gn=null;this.active=false;this.freq=freq;this.col=col; }
+  CellAudio.prototype.start=function(){
+    if(!audioCtx||this.active)return; this.active=true;
+    const now=audioCtx.currentTime;
+    this.osc=audioCtx.createOscillator();
+    this.osc.setPeriodicWave(getWave(this.col));
+    this.osc.frequency.setValueAtTime(this.freq,now);
+    this.gn=audioCtx.createGain();
+    this.gn.gain.setValueAtTime(0,now);
+    this.gn.gain.linearRampToValueAtTime(0.12,now+0.06);
+    this.osc.connect(this.gn); this.gn.connect(masterGain); this.osc.start(now);
+  };
+  CellAudio.prototype.stop=function(){
+    if(!audioCtx||!this.active)return; this.active=false;
+    const now=audioCtx.currentTime;
+    this.gn.gain.cancelScheduledValues(now);
+    this.gn.gain.setValueAtTime(this.gn.gain.value,now);
+    this.gn.gain.linearRampToValueAtTime(0,now+0.18);
+    const o=this.osc,g=this.gn;
+    setTimeout(()=>{try{o.stop();o.disconnect();g.disconnect();}catch(e){}},350);
+    this.osc=null;this.gn=null;
+  };
+  CellAudio.prototype.setVolume=function(v){
+    if(!this.active||!this.gn)return;
+    this.gn.gain.setTargetAtTime(Math.max(0,Math.min(0.18,v)),audioCtx.currentTime,0.05);
+  };
+
+  // ─── Three.js ───────────────────────────────────────────────────────────────
+  const canvas=document.getElementById('c');
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.shadowMap.enabled=true;
+  renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  renderer.setSize(window.innerWidth,window.innerHeight);
+
+  const scene=new THREE.Scene();
+  scene.fog=new THREE.Fog(0x0d0600,30,68);
+
+  const camera=new THREE.PerspectiveCamera(42,window.innerWidth/window.innerHeight,0.1,200);
+  camera.position.set(0,22,32);
+  camera.lookAt(0,0,0);
+
+  window.addEventListener('resize',()=>{
+    renderer.setSize(window.innerWidth,window.innerHeight);
+    camera.aspect=window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+  });
+
+  scene.add(new THREE.AmbientLight(0xffeedd,0.28));
+  const sun=new THREE.DirectionalLight(0xfff2cc,1.5);
+  sun.position.set(10,25,15); sun.castShadow=true;
+  sun.shadow.mapSize.set(2048,2048);
+  sun.shadow.camera.near=1;sun.shadow.camera.far=80;
+  sun.shadow.camera.left=-32;sun.shadow.camera.right=32;
+  sun.shadow.camera.top=32;sun.shadow.camera.bottom=-32;
+  scene.add(sun);
+  const fill=new THREE.PointLight(0xff7700,0.9,55); fill.position.set(-12,4,8); scene.add(fill);
+  const rim=new THREE.PointLight(0xffaa33,0.4,35); rim.position.set(8,-6,-12); scene.add(rim);
+
+  const ROWS=13,COLS=15,R=1.0,GAP=0.07;
+  const hexW=2*R+GAP, hexH=Math.sqrt(3)*R+GAP;
+  const MAX_H=3.2;
+  const offX=((COLS-1)*hexW)/2, offZ=((ROWS-1)*hexH)/2;
+
+  function makeHexShape(r){
+    const s=new THREE.Shape();
+    for(let i=0;i<6;i++){
+      const a=Math.PI/6+i*Math.PI/3;
+      i===0?s.moveTo(r*Math.cos(a),r*Math.sin(a)):s.lineTo(r*Math.cos(a),r*Math.sin(a));
+    }
+    s.closePath(); return s;
+  }
+
+  // Separate geometries: full extruded body + thin top cap for raycasting
+  const bodyGeo=new THREE.ExtrudeGeometry(makeHexShape(R*0.92),{
+    depth:MAX_H,bevelEnabled:true,bevelSize:0.07,bevelThickness:0.07,bevelSegments:3
+  });
+
+  // Flat hex for raycasting the top face — we'll position it dynamically
+  const topCapGeo=new THREE.ShapeGeometry(makeHexShape(R*0.90));
+
+  const waxPalette=[0xf5a200,0xeaa000,0xfcc820,0xe08010,0xf8d038,0xd97010,0xfab830,0xe89018];
+  const darkWax=new THREE.MeshStandardMaterial({color:0x160800,roughness:0.8,metalness:0.01});
+  const invisMat=new THREE.MeshBasicMaterial({visible:false,side:THREE.DoubleSide});
+
+  const group=new THREE.Group();
+  group.rotation.x=-0.15;
+  scene.add(group);
+
+  const NBR_EVEN=[[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[-1,1]];
+  const NBR_ODD= [[-1,0],[1,0],[0,-1],[0,1],[1,-1],[1,1]];
+
+  const cells=[], grid=[];
+  // meshes list for raycasting
+  const rayTargets=[];
+
+  for(let row=0;row<ROWS;row++){
+    grid[row]=[];
+    for(let col=0;col<COLS;col++){
+      const ox=col*hexW+(row%2)*hexW*0.5-offX;
+      const oz=row*hexH-offZ;
+      const bc=waxPalette[Math.floor(Math.random()*waxPalette.length)];
+      const topMat=new THREE.MeshStandardMaterial({color:bc,roughness:0.22,metalness:0.08});
+
+      // visible body
+      const body=new THREE.Mesh(bodyGeo,[topMat,darkWax]);
+      body.castShadow=true; body.receiveShadow=true;
+      body.rotation.x=-Math.PI/2;
+      body.position.set(ox,0,oz);
+      group.add(body);
+
+      // invisible top cap for raycasting — sits at top of extruded body
+      // The extruded geo depth = MAX_H, body rotated -90° on X so depth goes up in Y
+      // Cap is placed at y = MAX_H above body origin, rotated to face up
+      const cap=new THREE.Mesh(topCapGeo,invisMat);
+      cap.rotation.x=-Math.PI/2;
+      cap.position.set(ox, MAX_H, oz);
+      group.add(cap);
+
+      const freq=PENTA_FREQS[row];
+      const c={
+        body, cap, ox, oz, row, col,
+        baseColor:new THREE.Color(bc),
+        phase:Math.random()*Math.PI*2,
+        speed:0.45+Math.random()*0.45,
+        amp:0.18+Math.random()*0.22,
+        alive:false,nextAlive:false,
+        age:0,born:false,dying:false,
+        currentH:0.025,birthFlash:0,
+        audio:new CellAudio(freq,col)
+      };
+      cells.push(c);
+      grid[row][col]=cells.length-1;
+      cap.userData.cellIdx=cells.length-1;
+      body.userData.cellIdx=cells.length-1;
+      rayTargets.push(cap);
+      rayTargets.push(body);
+    }
+  }
+
+  function getNeighborCount(row,col){
+    const offs=(row%2===0)?NBR_EVEN:NBR_ODD;
+    let n=0;
+    for(const [dc,dr] of offs){
+      const nr=row+dr,nc=col+dc;
+      if(nr>=0&&nr<ROWS&&nc>=0&&nc<COLS&&cells[grid[nr][nc]].alive) n++;
+    }
+    return n;
+  }
+
+  function stepGoL(){
+    cells.forEach(c=>{
+      const n=getNeighborCount(c.row,c.col);
+      c.nextAlive=c.alive?(n===1):(n===2);
+    });
+    cells.forEach(c=>{
+      c.born=!c.alive&&c.nextAlive;
+      c.dying=c.alive&&!c.nextAlive;
+      if(c.born){c.age=0;c.birthFlash=1.0;c.audio.start();}
+      else if(c.alive&&c.nextAlive) c.age++;
+      if(c.dying) c.audio.stop();
+      c.alive=c.nextAlive;
+    });
+  }
+
+  // ─── Raycasting ─────────────────────────────────────────────────────────────
+  const raycaster=new THREE.Raycaster();
+  const mouse=new THREE.Vector2(-9999,-9999);
+
+  function pickCell(clientX,clientY){
+    const mx=(clientX/window.innerWidth)*2-1;
+    const my=-(clientY/window.innerHeight)*2+1;
+    raycaster.setFromCamera(new THREE.Vector2(mx,my),camera);
+    // First try caps (top faces), then fall back to bodies
+    const hits=raycaster.intersectObjects(rayTargets,false);
+    for(const h of hits){
+      const idx=h.object.userData.cellIdx;
+      if(idx!==undefined) return cells[idx];
+    }
+    return null;
+  }
+
+  // Update cap Y position each frame to sit on current top of scaled hex
+  function updateCapPositions(){
+    cells.forEach(c=>{
+      // body scale.z controls height; body rotated -90° on X so local Z → world Y
+      // body position.y = 0, scale.z = currentH, depth = MAX_H
+      // top of body in world Y = currentH * MAX_H (approx, ignoring bevel)
+      c.cap.position.y = c.currentH * MAX_H + 0.05;
+    });
+  }
+
+  // ─── Interaction ────────────────────────────────────────────────────────────
+  let painting=false, paintValue=null, hintFaded=false;
+
+  function activateCell(c,value){
+    if(!c||c.alive===value)return;
+    c.alive=value;c.born=value;c.dying=!value;
+    if(value){c.age=0;c.birthFlash=1.0;c.audio.start();}
+    else c.audio.stop();
+    if(!hintFaded){document.getElementById('hint').style.opacity='0';hintFaded=true;}
+  }
+
+  function onDown(cx,cy){
+    ensureAudio();
+    mouse.x=(cx/window.innerWidth)*2-1;
+    mouse.y=-(cy/window.innerHeight)*2+1;
+    const c=pickCell(cx,cy);
+    if(c){paintValue=!c.alive;activateCell(c,paintValue);painting=true;}
+  }
+  function onMove(cx,cy){
+    mouse.x=(cx/window.innerWidth)*2-1;
+    mouse.y=-(cy/window.innerHeight)*2+1;
+    if(!painting)return;
+    const c=pickCell(cx,cy);
+    if(c) activateCell(c,paintValue);
+  }
+  function onUp(){painting=false;paintValue=null;}
+
+  canvas.addEventListener('mousedown',e=>onDown(e.clientX,e.clientY));
+  canvas.addEventListener('mousemove',e=>onMove(e.clientX,e.clientY));
+  window.addEventListener('mouseup',onUp);
+  canvas.addEventListener('touchstart',e=>{e.preventDefault();onDown(e.touches[0].clientX,e.touches[0].clientY);},{passive:false});
+  canvas.addEventListener('touchmove',e=>{e.preventDefault();onMove(e.touches[0].clientX,e.touches[0].clientY);},{passive:false});
+  canvas.addEventListener('touchend',onUp);
+
+  // ─── Controls ───────────────────────────────────────────────────────────────
+  let paused=false,generation=0;
+  const genEl=document.getElementById('gen');
+
+  document.getElementById('btnPause').addEventListener('click',function(){
+    paused=!paused;this.textContent=paused?'resume':'pause';
+  });
+  document.getElementById('btnClear').addEventListener('click',()=>{
+    cells.forEach(c=>{
+      if(c.alive)c.audio.stop();
+      c.alive=false;c.nextAlive=false;c.age=0;
+      c.born=false;c.dying=false;c.birthFlash=0;
+    });
+    generation=0;genEl.textContent='gen 0';
+  });
+  document.getElementById('btnMute').addEventListener('click',function(){
+    ensureAudio();muted=!muted;this.textContent=muted?'unmute':'mute';
+    const now=audioCtx.currentTime;
+    masterGain.gain.cancelScheduledValues(now);
+    masterGain.gain.setValueAtTime(masterGain.gain.value,now);
+    masterGain.gain.linearRampToValueAtTime(muted?0:0.7,now+0.2);
+  });
+
+  // ─── Render loop ─────────────────────────────────────────────────────────────
+  const TICK=0.55;
+  let tickTimer=0,tickFrac=0;
+  function smoothstep(e0,e1,x){const t=Math.max(0,Math.min(1,(x-e0)/(e1-e0)));return t*t*(3-2*t);}
+
+  const clock=new THREE.Clock();
+
+  // Hover via raycasting against caps
+  let hoveredCell=null;
+  function updateHover(){
+    const hits=raycaster.intersectObjects(rayTargets,false);
+    hoveredCell=null;
+    for(const h of hits){
+      const idx=h.object.userData.cellIdx;
+      if(idx!==undefined){hoveredCell=cells[idx];break;}
+    }
+  }
+
+  function animate(){
+    requestAnimationFrame(animate);
+    const dt=clock.getDelta(),t=clock.elapsedTime;
+
+    if(!paused){
+      tickTimer+=dt;
+      if(tickTimer>=TICK){
+        tickTimer-=TICK;
+        stepGoL();
+        generation++;
+        genEl.textContent='gen '+generation;
+      }
+      tickFrac=tickTimer/TICK;
+    }
+
+    raycaster.setFromCamera(mouse,camera);
+    updateHover();
+
+    cells.forEach(c=>{
+      const hover=(hoveredCell===c)?1:smoothstep(3,0,
+        Math.sqrt((c.ox-(hoveredCell?hoveredCell.ox:99999))**2+(c.oz-(hoveredCell?hoveredCell.oz:99999))**2)
+      );
+
+      const wave=(Math.sin(t*c.speed+c.phase+c.ox*0.18+c.oz*0.13)*0.5+0.5);
+      const breath=Math.sin(t*0.28)*0.06+0.94;
+
+      if(c.birthFlash>0) c.birthFlash=Math.max(0,c.birthFlash-dt*2.8);
+
+      let targetH;
+      if(c.alive){
+        targetH=0.28+wave*c.amp*0.5*breath+hover*0.4+Math.min(c.age*0.025,0.18);
+      } else {
+        targetH=0.025+wave*0.03*breath+hover*0.12;
+      }
+      c.currentH+=(targetH-c.currentH)*0.12;
+      const sh=Math.max(0.02,c.currentH);
+      c.body.scale.z=sh;
+
+      if(c.alive) c.audio.setVolume(sh*0.13);
+
+      const m=c.body.material[0];
+      let r,g,b,emissive=0;
+
+      if(c.birthFlash>0.01){
+        const f=c.birthFlash;
+        r=1.0;g=0.88+f*0.12;b=0.45+f*0.55;
+        emissive=0.35+f*0.65;
+        m.emissive.setRGB(1,0.8,0.35);
+      } else if(c.alive){
+        const bright=0.55+sh*0.55+Math.min(c.age*0.01,0.15);
+        r=c.baseColor.r*bright;g=c.baseColor.g*bright*0.84;b=c.baseColor.b*bright*0.32;
+        emissive=hover*0.22+(sh-0.3)*0.04;
+        m.emissive.setRGB(1,0.5,0.08);
+      } else if(c.dying){
+        const fade=tickFrac;
+        r=c.baseColor.r*(0.22-fade*0.18);g=c.baseColor.g*(0.09-fade*0.07);b=c.baseColor.b*0.03;
+        emissive=0.06*(1-fade);
+        m.emissive.setRGB(0.7,0.2,0.04);
+      } else {
+        r=0.055+hover*0.06;g=0.022+hover*0.03;b=0.007;
+        emissive=hover*0.05;
+        m.emissive.setRGB(0.5,0.2,0.05);
+      }
+
+      m.color.setRGB(r,g,b);
+      m.emissiveIntensity=emissive;
+    });
+
+    updateCapPositions();
+
+    group.rotation.y=Math.sin(t*0.05)*0.08;
+    fill.intensity=0.85+Math.sin(t*1.1)*0.18;
+    fill.color.setHSL(0.075+Math.sin(t*0.16)*0.02,1,0.5);
+
+    renderer.render(scene,camera);
+  }
+
+  animate();
+})();
+</script>
+</body>
+</html>
